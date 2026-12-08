@@ -6,7 +6,7 @@
 	update = rebase
 [submodule "planners/crowdnav"]
 	path = planners/crowdnav
-	url = https://github.com/arena-planners/crowdnav.git
+	url = https://github.com/kkieslich/crowdnav.git
 	planner = crowdnav
 	branch = master
 	update = rebase
@@ -48,7 +48,7 @@
 	update = rebase
 [submodule "planners/hateb"]
 	path = planners/hateb
-	url = https://github.com/arena-planners/hateb.git
+	url = https://github.com/kkieslich/hateb.git
 	branch = jazzy
 	planner = hateb
 	kind = nav2
