@@ -61,7 +61,7 @@
 	update = rebase
 [submodule "planners/cd-sarl"]
 	path = planners/cd-sarl
-	url = https://github.com/arena-planners/cd-sarl.git
+	url = https://github.com/kkieslich/cd-sarl.git
 	planner = cd-sarl
 	branch = master
 	update = rebase

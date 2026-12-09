@@ -101,3 +101,133 @@ def test_crowdnav_startup_fails_loudly_when_weights_missing_and_loads_strict_whe
     if not (CROWDNAV_DIR / "model" / "rl_model.pth").exists():
         auto_policy = mod._build_policy(device="cpu")
         assert auto_policy is not None
+
+
+def _legacy_unbatched_action_values(pol, state) -> list[float]:
+    import torch
+    from state import ActionXY
+
+    pol.build_action_space(state.self_state.v_pref)
+    vals: list[float] = []
+    for action in pol.action_space:
+        next_self_state = pol.propagate(state.self_state, action)
+        next_human_states = [pol.propagate(h, ActionXY(h.vx, h.vy)) for h in state.human_states]
+        reward = pol._compute_reward(next_self_state, next_human_states)
+        batch_next_states = torch.cat(
+            [torch.Tensor([next_self_state + nh]).to(pol.device) for nh in next_human_states],
+            dim=0,
+        )
+        rotated = pol.rotate(batch_next_states).unsqueeze(0)
+        next_val = float(pol.model(rotated).item())
+        vals.append(reward + pow(pol.gamma, pol.time_step * state.self_state.v_pref) * next_val)
+    return vals
+
+
+def test_sarl_batched_81xmx13_equivalence_horizon_and_850_walker_latency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    mod = _load_crowdnav_module()
+
+    cfg = configparser.RawConfigParser()
+    cfg.read(str(CROWDNAV_DIR / "configs" / "policy.config"))
+    torch.manual_seed(42)
+    ref_policy = mod.SARLPolicy()
+    ref_policy.configure(cfg)
+    ckpt = tmp_path / "rl_model.pth"
+    torch.save(ref_policy.model.state_dict(), str(ckpt))
+
+    monkeypatch.delenv("ARENA_CROWDNAV_DEVICE", raising=False)
+    pol = mod._build_policy(weights_path=ckpt)
+    assert pol.device.type == "cpu"
+    mod._policy = pol
+
+    rng = np.random.default_rng(20261209)
+    for m_humans in (1, 5, 24):
+        ss = mod.FullState(1.2, -0.8, 0.3, -0.1, 0.3, 9.5, 4.2, 1.0, 0.4)
+        humans = [
+            mod.ObservableState(
+                float(rng.uniform(-5.0, 5.0)),
+                float(rng.uniform(-5.0, 5.0)),
+                float(rng.uniform(-1.2, 1.2)),
+                float(rng.uniform(-1.2, 1.2)),
+                0.3,
+            )
+            for _ in range(m_humans)
+        ]
+        js = mod.JointState(ss, humans)
+        batched_act = pol.predict(js)
+        batched_vals = list(pol.action_values)
+        legacy_vals = _legacy_unbatched_action_values(pol, js)
+        assert np.allclose(batched_vals, legacy_vals, atol=1e-5, rtol=1e-5)
+        legacy_act = pol.action_space[int(np.argmax(legacy_vals))]
+        assert (batched_act.vx, batched_act.vy) == pytest.approx((legacy_act.vx, legacy_act.vy), abs=1e-6)
+
+    # M == 0 (no nearby walkers or all walkers on another floor) runs cleanly and matches absent-human SARL value
+    ss_empty = mod.FullState(0.0, 0.0, 0.0, 0.0, 0.3, 0.45, 0.0, 1.0, 0.0)
+    empty_act = pol.predict(mod.JointState(ss_empty, []))
+    sentinel_act = pol.predict(mod.JointState(ss_empty, [mod.ObservableState(15.0, 15.0, 0.0, 0.0, 0.3)]))
+    assert np.isfinite(empty_act.vx) and np.isfinite(empty_act.vy)
+    assert (empty_act.vx, empty_act.vy) == pytest.approx((sentinel_act.vx, sentinel_act.vy), abs=1e-6)
+    assert empty_act.vx > 0.0
+
+    # 10 m local sensing horizon strips distant & other-floor (y + 35 m) walkers identically
+    near_peds = [
+        [
+            i,
+            float(rng.uniform(-6.0, 6.0)),
+            float(rng.uniform(-6.0, 6.0)),
+            float(rng.uniform(-1.0, 1.0)),
+            float(rng.uniform(-1.0, 1.0)),
+        ]
+        for i in range(8)
+    ]
+    far_and_other_floor_peds = [
+        [
+            100 + i,
+            float(rng.uniform(15.0, 80.0)),
+            float(rng.uniform(30.0, 90.0)),
+            float(rng.uniform(-1.0, 1.0)),
+            float(rng.uniform(-1.0, 1.0)),
+        ]
+        for i in range(842)
+    ]
+    base_features = {
+        "robot_pose": [0.0, 0.0, 0.0],
+        "robot_state": [0.0, 0.0, 0.2, 0.0],
+        "goal_pose": [8.0, 2.0, 0.0],
+    }
+    act_near = mod.step({**base_features, "pedestrians": near_peds})
+    vals_near = list(pol.action_values)
+    act_850 = mod.step({**base_features, "pedestrians": near_peds + far_and_other_floor_peds})
+    vals_850 = list(pol.action_values)
+    assert act_850 == pytest.approx(act_near, abs=1e-7)
+    assert np.allclose(vals_850, vals_near, atol=1e-7)
+
+    # Benchmark 850 walkers (including >24 within 10 m so full (81, 24, 13) batch executes): must be < 5 ms/tick
+    dense_850 = [
+        [
+            i,
+            float(rng.uniform(-6.0, 6.0)),
+            float(rng.uniform(-6.0, 6.0)),
+            float(rng.uniform(-1.0, 1.0)),
+            float(rng.uniform(-1.0, 1.0)),
+        ]
+        for i in range(40)
+    ] + far_and_other_floor_peds[:810]
+    dense_features = {**base_features, "pedestrians": dense_850}
+    for _ in range(3):
+        mod.step(dense_features)
+    t0 = time.perf_counter()
+    iters = 30
+    for _ in range(iters):
+        out = mod.step(dense_features)
+    mean_ms = (time.perf_counter() - t0) * 1000.0 / iters
+    assert len(out) == 2 and all(np.isfinite(v) for v in out)
+    assert mean_ms < 5.0, f"Expected < 5.0 ms/tick at 850 walkers on CPU, got {mean_ms:.3f} ms"
+    print(f"Batched (81, 24, 13) SARL CPU latency @ 850 walkers: {mean_ms:.3f} ms/tick")
