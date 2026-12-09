@@ -8,7 +8,11 @@ schema validation, error aggregation, sync/wait_for_obs) lives in rosnav_rl.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
 from rclpy.clock import Clock, ClockType
@@ -70,6 +74,8 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._stale: bool = True
         self._timestamp: Time | None = None
         self._msg_stamp_ns: int | None = None
+        self._msg_step_ns: int | None = None
+        self._update_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._qos_profile: QoSProfile | None = None
         self._latest_msg: RosMessageType | None = self.message_type()
 
@@ -87,12 +93,47 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         header = getattr(msg, "header", None)
         stamp = getattr(header, "stamp", None) if header is not None else None
         if stamp is not None and hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
-            self._msg_stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            if self._msg_stamp_ns is not None and 0 < (stamp_ns - self._msg_stamp_ns) <= 500_000_000:
+                self._msg_step_ns = stamp_ns - self._msg_stamp_ns
+            self._msg_stamp_ns = stamp_ns
         self.update_count += 1
+        if self._update_waiters:
+            for waiter_loop, waiter_ev in tuple(self._update_waiters):
+                with contextlib.suppress(RuntimeError):
+                    waiter_loop.call_soon_threadsafe(waiter_ev.set)
 
     @property
     def msg_stamp_ns(self) -> int | None:
         return self._msg_stamp_ns
+
+    @property
+    def msg_step_ns(self) -> int | None:
+        return self._msg_step_ns
+
+    async def wait_until(self, predicate: Callable[[], bool], timeout_s: float) -> bool:
+        if predicate():
+            return True
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        entry = (loop, ev)
+        self._update_waiters.add(entry)
+        deadline = time.monotonic() + timeout_s
+        try:
+            while not predicate():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return predicate()
+                ev.clear()
+                if predicate():
+                    return True
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=remaining)
+                except TimeoutError:
+                    return predicate()
+            return True
+        finally:
+            self._update_waiters.discard(entry)
 
     @property
     def latest_msg(self) -> RosMessageType | None:

@@ -152,7 +152,9 @@ class ArenaPedestrianCollector(Collector[arena_people_msgs.Pedestrians, ArenaPed
 
     simulation_scoped = True  # arena_peds is published at the env (simulation) namespace, not the robot's
 
-    def _preprocess(self, msg: arena_people_msgs.Pedestrians) -> ArenaPedestrianDetections:
+    def _preprocess(self, msg: arena_people_msgs.Pedestrians | np.ndarray) -> ArenaPedestrianDetections:
+        if isinstance(msg, np.ndarray):
+            return msg
         if not msg.pedestrians:
             return np.empty((0, 5), dtype=np.float32)
         out = np.empty((len(msg.pedestrians), 5), dtype=np.float32)

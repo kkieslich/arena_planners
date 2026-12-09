@@ -286,6 +286,8 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         self._cmd_vel_pub: rclpy.publisher.Publisher | None = None
         self._driving = False
+        self._episode_active = False
+        self._physics_dt_ns: int = 0
         self._signal = ""
         self._seq: int = 0
         self._last_heartbeat_ns: int = 0
@@ -537,7 +539,7 @@ class PlannerEdgeNode(ArenaMixinNode):
                             timing["sim"] += tick_start - pulsed_at
 
                             t = self.sim_time
-                            if not self._driving and self._pending_phase_reset is None:
+                            if not self._driving and not self._episode_active and self._pending_phase_reset is None:
                                 self._beat.pulse(stamp=t.to_msg())
                                 pulsed_at = loop.time()
                                 continue
@@ -649,10 +651,32 @@ class PlannerEdgeNode(ArenaMixinNode):
                 features = self._filter_wire_features(self._obs_manager.collect())
                 self._advance_execution(features, self.sim_time.to_seconds())
 
+    async def _probe_sim_physics_dt_ns(self) -> int:
+        sim_ns = self._simulation_namespace.rstrip("/")
+        candidates: list[str] = []
+        if sim_ns:
+            candidates.append(f"{sim_ns}/flatsim/get_parameters")
+        candidates.append("/flatsim/get_parameters")
+        for srv_name in dict.fromkeys(candidates):
+            client = self.create_client_wrapper(GetParameters, srv_name, timeout=0.5)
+            try:
+                if not client.client.service_is_ready():
+                    continue
+                response = await client.call_timeout(GetParameters.Request(names=["physics_dt"]))
+            except Exception:
+                continue
+            finally:
+                self.destroy_client(client.client)
+            values = response.values if response is not None else []
+            if values and values[0].type == ParameterType.PARAMETER_DOUBLE and values[0].double_value > 0.0:
+                return max(0, round(float(values[0].double_value) * 1_000_000_000))
+        return 0
+
     async def _snap_intervals(self) -> tuple[float, float]:
         """Planner tick and follow tick snapped to whole physics steps so lockstep chunks and ticks coincide."""
         requested = 1.0 / self._rate.value
         follow = min(requested, 1.0 / _FOLLOW_RATE_HZ)
+        self._physics_dt_ns = await self._probe_sim_physics_dt_ns()
         client = self.create_client_wrapper(GetParameters, "/arena/get_parameters", timeout=_PHYSICS_DT_TIMEOUT_S)
         dt: float | None = None
         try:
@@ -662,7 +686,9 @@ class PlannerEdgeNode(ArenaMixinNode):
         else:
             values = response.values if response is not None else []
             if values and values[0].type == ParameterType.PARAMETER_DOUBLE and values[0].double_value > 0.0:
-                dt = values[0].double_value
+                dt_val = float(values[0].double_value)
+                dt = dt_val
+                self._physics_dt_ns = max(0, round(dt_val * 1_000_000_000))
             else:
                 self.get_logger().warning(f"physics_dt unavailable on /arena, planner tick stays {requested:.4f}s")
         finally:
@@ -694,6 +720,18 @@ class PlannerEdgeNode(ArenaMixinNode):
     @property
     def is_driving(self) -> bool:
         return self._driving
+
+    @property
+    def episode_active(self) -> bool:
+        return self._episode_active
+
+    def set_episode_active(self, active: bool) -> None:
+        self._episode_active = bool(active)
+        if not self._episode_active:
+            self._pending_phase_reset = None
+
+    def current_pose_2d(self) -> tuple[float, float, float] | None:
+        return self._current_pose_for_plan()
 
     def stage_phase_reset(
         self,
@@ -751,6 +789,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._plan_due = self._plan_client is not None and self._active_goal_pose is not None
         self._ticks_since_plan = 0
         self._driving = True
+        self._episode_active = True
         self._trigger_reanchor()
         await asyncio.sleep(0)
         t_after = self.sim_time
@@ -785,6 +824,7 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._plan_due = self._plan_client is not None and self._active_goal_pose is not None
         self._ticks_since_plan = 0
         self._driving = True
+        self._episode_active = True
 
     def _seed_goal_pose(self, initial_state: dict | None, t: Time) -> None:
         goal_dict = (initial_state or {}).get("goal_pose")
@@ -815,17 +855,23 @@ class PlannerEdgeNode(ArenaMixinNode):
         tf_gen = self._obs_manager.generator("robot_pose_from_tf") or self._obs_manager.generator("robot_pose")
         tf_pose = tf_gen if isinstance(tf_gen, RobotPoseTFGenerator) else None
         rclpy_t = t.to_rclpy()
-        min_ns = t_ns - _OBS_STAMP_EPS_NS
 
         def _ready() -> bool:
             if odom is not None:
-                if odom.stale or odom.msg_stamp_ns is None or odom.msg_stamp_ns < min_ns:
+                step_ns = self._physics_dt_ns or odom.msg_step_ns or 0
+                max_age_ns = max(_OBS_STAMP_EPS_NS, step_ns - _OBS_STAMP_EPS_NS)
+                if odom.stale or odom.msg_stamp_ns is None or odom.msg_stamp_ns < (t_ns - max_age_ns):
                     return False
                 return True
             if tf_pose is not None and tf_pose.ready and not tf_pose.has_transform_at(rclpy_t):
                 return False
             return True
 
+        if _ready():
+            return
+        if odom is not None:
+            await odom.wait_until(_ready, _OBS_SYNC_WAIT_S)
+            return
         deadline = self.event_loop.time() + _OBS_SYNC_WAIT_S
         while not _ready() and self.event_loop.time() < deadline:
             await asyncio.sleep(0.0005)

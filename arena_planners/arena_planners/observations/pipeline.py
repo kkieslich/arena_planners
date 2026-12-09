@@ -57,6 +57,7 @@ class Pipeline:
         self._sim_ns = Namespace(simulation_ns) if simulation_ns else self._ns.simulation_ns
         self._collectors: dict[str, Collector] = {}
         self._generators: dict[str, Generator] = {}
+        self._injected_sources: set[int] = set()
         self._sub_handles: list = []
         self.generator_seconds: dict[str, float] = {}
 
@@ -66,8 +67,14 @@ class Pipeline:
             base_ns = self._sim_ns if source.simulation_scoped else self._ns
             topic = source.topic if source.topic.startswith("/") or not self._ns else str(base_ns(source.topic))
             qos_value = qos if qos is not None else 10
+
+            def _on_topic_msg(msg: Any, _source: Collector = source) -> None:
+                if id(_source) in self._injected_sources:
+                    return
+                _source.update(msg)
+
             self._sub_handles.append(
-                self._node.create_subscription(source.message_type, topic, source.update, qos_value)
+                self._node.create_subscription(source.message_type, topic, _on_topic_msg, qos_value)
             )
         elif isinstance(source, Generator):
             self._generators[name] = source
@@ -111,6 +118,7 @@ class Pipeline:
         collector = self._collectors.get(name)
         if collector is None:
             return False
+        self._injected_sources.add(id(collector))
         collector.update(msg)
         return True
 
@@ -123,6 +131,7 @@ class Pipeline:
         for sub in self._sub_handles:
             self._node.destroy_subscription(sub)
         self._sub_handles.clear()
+        self._injected_sources.clear()
 
     @classmethod
     def from_config(

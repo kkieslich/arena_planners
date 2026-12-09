@@ -336,3 +336,58 @@ def test_planner_edge_node_synchronous_plan_barrier_and_staged_phase_reset() -> 
             server_node.destroy_node()
 
     asyncio.run(_scenario())
+
+
+def test_pipeline_inject_shields_source_from_async_topic_callbacks() -> None:
+    callbacks: dict[str, object] = {}
+
+    def _fake_create_sub(_msg_type: object, topic: str, cb: object, _qos: object) -> object:
+        callbacks[topic] = cb
+        return MagicMock()
+
+    node = MagicMock()
+    node.create_subscription.side_effect = _fake_create_sub
+
+    pipeline = Pipeline(node)
+    goal = PoseStampedCollector("goal_pose", topic="/robot/goal_pose")
+    pipeline.add("goal_pose", goal)
+
+    injected = geometry_msgs.msg.PoseStamped()
+    injected.pose.position.x = 12.5
+    injected.pose.position.y = -3.0
+    injected.pose.orientation.w = 1.0
+    assert pipeline.inject("goal_pose", injected)
+
+    # Simulate an out-of-order DDS message arriving after synchronous injection
+    stale_dds = geometry_msgs.msg.PoseStamped()
+    stale_dds.pose.position.x = 99.0
+    stale_dds.pose.position.y = 99.0
+    stale_dds.pose.orientation.w = 1.0
+    cb = callbacks["/robot/goal_pose"]
+    assert callable(cb)
+    cb(stale_dds)
+
+    obs = pipeline.collect()["goal_pose"]
+    assert obs is not None
+    assert float(obs[0]) == pytest.approx(12.5)
+    assert float(obs[1]) == pytest.approx(-3.0)
+
+
+def test_vectorized_lookahead_clear_matches_scalar_is_clear() -> None:
+    from arena_planners.geometry import lookahead_clear_on_path
+    from arena_planners.observations.utils.costmap import CostmapGrid
+
+    rng = np.random.default_rng(42)
+    grid_data = (rng.integers(0, 100, size=(120, 160), dtype=np.int8)).copy()
+    grid_data[40:45, 50:70] = 100
+    costmap = CostmapGrid(data=grid_data, resolution=0.05, origin_x=-1.0, origin_y=-1.0)
+
+    xs = np.linspace(0.0, 5.0, 200)
+    ys = 0.8 * np.sin(xs) + 1.0
+    path = np.column_stack([xs, ys])
+
+    for rx, ry in [(0.2, 1.1), (1.4, 1.7), (2.3, 1.4), (3.8, 0.5)]:
+        pose = np.array([rx, ry, 0.0], dtype=np.float32)
+        fast = lookahead_clear_on_path(path, pose, 2.0, costmap.is_clear)
+        scalar = lookahead_clear_on_path(path, pose, 2.0, lambda x, y: costmap.is_clear(x, y))
+        assert fast == scalar
