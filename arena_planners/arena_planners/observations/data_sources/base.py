@@ -40,6 +40,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
     fallback_value: ProcessedDataType | None = None
     up_to_date_required: bool = False
     simulation_scoped: bool = False  # resolve topic at the simulation namespace, not the robot one
+    persist_across_reset: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -68,6 +69,7 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._value: ProcessedDataType | None = self._preprocess(self.message_type())
         self._stale: bool = True
         self._timestamp: Time | None = None
+        self._msg_stamp_ns: int | None = None
         self._qos_profile: QoSProfile | None = None
         self._latest_msg: RosMessageType | None = self.message_type()
 
@@ -82,7 +84,21 @@ class Collector(Generic[RosMessageType, ProcessedDataType], DataSource):  # noqa
         self._value = self._preprocess(msg)
         self._stale = False
         self._timestamp = self._clock.now() if self._clock else None
+        header = getattr(msg, "header", None)
+        stamp = getattr(header, "stamp", None) if header is not None else None
+        if stamp is not None and hasattr(stamp, "sec") and hasattr(stamp, "nanosec"):
+            self._msg_stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
         self.update_count += 1
+
+    @property
+    def msg_stamp_ns(self) -> int | None:
+        return self._msg_stamp_ns
+
+    @property
+    def latest_msg(self) -> RosMessageType | None:
+        if self._stale:
+            return None
+        return self._latest_msg
 
     @property
     def stale(self) -> bool:

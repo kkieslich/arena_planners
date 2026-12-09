@@ -95,9 +95,29 @@ class Pipeline:
 
     def reset(self) -> None:
         for collector in {id(c): c for c in self._collectors.values()}.values():
+            if collector.persist_across_reset and not collector.stale:
+                continue
             collector.stale = True
         for generator in {id(g): g for g in self._generators.values()}.values():
             generator.reset()
+
+    def collector(self, name: str) -> Collector | None:
+        return self._collectors.get(name)
+
+    def generator(self, name: str) -> Generator | None:
+        return self._generators.get(name)
+
+    def inject(self, name: str, msg: Any) -> bool:
+        collector = self._collectors.get(name)
+        if collector is None:
+            return False
+        collector.update(msg)
+        return True
+
+    def invalidate(self, name: str) -> None:
+        collector = self._collectors.get(name)
+        if collector is not None:
+            collector.stale = True
 
     def shutdown(self) -> None:
         for sub in self._sub_handles:
@@ -145,10 +165,22 @@ class Pipeline:
                 topic = params.pop("topic", name)
                 source = cls_(name, topic=topic, **params)
             else:
-                source = cls_(name, node=node, source_frame=source_frame, target_frame=target_frame, **params)
+                source = cls_(
+                    name,
+                    node=node,
+                    source_frame=source_frame,
+                    target_frame=target_frame,
+                    **params,
+                )
             p.add(name, source)
 
         for alias, target in aliases.items():
             p.alias(alias, target)
+
+        odom_col = next((c for c in p._collectors.values() if isinstance(c, OdometryCollector)), None)
+        if odom_col is not None:
+            for gen in p._generators.values():
+                if isinstance(gen, RobotPoseTFGenerator):
+                    gen.bind_odom_collector(odom_col)
 
         return p

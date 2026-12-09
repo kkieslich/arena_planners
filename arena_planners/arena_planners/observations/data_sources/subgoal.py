@@ -26,7 +26,13 @@ class SubgoalGenerator(Generator[Pose2D]):
         "costmap": None,
     }
 
-    def __init__(self, name: str, lookahead: float = 2.0, require_plan: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        name: str,
+        lookahead: float = 2.0,
+        require_plan: bool = True,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(name, **kwargs)
         self._lookahead = float(lookahead)
         self._require_plan = bool(require_plan)

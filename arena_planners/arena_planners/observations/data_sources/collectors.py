@@ -132,6 +132,8 @@ class OccupancyGridCollector(Collector[nav_msgs.OccupancyGrid, CostmapGrid]):
     paying tens of kilobytes per tick to send it to every planner subprocess.
     """
 
+    persist_across_reset = True
+
     def _preprocess(self, msg: nav_msgs.OccupancyGrid) -> CostmapGrid:
         info = msg.info
         if info.width == 0 or info.height == 0:

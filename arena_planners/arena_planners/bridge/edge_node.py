@@ -73,6 +73,8 @@ from .transport import (
 )
 
 if typing.TYPE_CHECKING:
+    from arena_rclpy_mixins import ActionClientWrapper, Time
+
     from arena_planners.observations.pipeline import Pipeline
 
 
@@ -88,12 +90,22 @@ _TIMING_LOG_EVERY = 100
 _FOLLOW_RATE_HZ = 20.0
 _WARN_FIRST_S = 1.0
 _WARN_MAX_S = 60.0
+_OBS_SYNC_WAIT_S = 0.05
+_OBS_STAMP_EPS_NS = 1_000_000
+_GLOBAL_PLAN_READY_POLL_S = 0.05
+_GLOBAL_PLAN_CALL_TIMEOUT_S = 10.0
 
 
 class _Patience:
     """One wait on the planner: warns at doubling intervals, dies past deadline_s (0 = never)."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, logger: RcutilsLogger, what: str, deadline_s: float) -> None:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        logger: RcutilsLogger,
+        what: str,
+        deadline_s: float,
+    ) -> None:
         self._loop = loop
         self._logger = logger
         self._what = what
@@ -220,6 +232,11 @@ class PlannerEdgeNode(ArenaMixinNode):
         simulation_namespace: str = "",
         velocity_limits: dict[str, tuple[float, float]] | None = None,
         deadline_s: float = 0.0,
+        global_plan_action: str = "",
+        global_plan_key: str = "global_plan",
+        replan_period_s: float = 1.0,
+        planner_id: str = "",
+        pre_tick_hook: typing.Callable[[Time], typing.Awaitable[None]] | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(node_name, namespace=namespace, use_global_arguments=False, **kwargs)
@@ -232,6 +249,11 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._simulation_namespace = simulation_namespace
         self._velocity_limits = velocity_limits or {}
         self._deadline_s = float(deadline_s)
+        self._global_plan_action = str(global_plan_action)
+        self._global_plan_key = str(global_plan_key)
+        self._replan_period_s = float(replan_period_s)
+        self._planner_id = str(planner_id)
+        self._pre_tick_hook = pre_tick_hook
         self._primitives = Primitives()
         self._move_limits = Limits.from_velocity_limits(self._velocity_limits)
         self._chunk_config = ChunkConfig()
@@ -239,6 +261,16 @@ class PlannerEdgeNode(ArenaMixinNode):
         self._execution: Move | WaypointChunk | VelocityChunk | None = None
 
         self._obs_manager: Pipeline | None = None
+        self._plan_client: ActionClientWrapper | None = None
+        self._replan_every_ticks: int = 10
+        self._ticks_since_plan: int = 0
+        self._plan_due: bool = False
+        self._active_goal_pose: geometry_msgs.msg.PoseStamped | None = None
+        self._pending_phase_reset: tuple[str, dict | None] | None = None
+        self._reanchor_requested: bool = False
+        self._skip_initial_rate_tick: bool = False
+        self._active_rate_done: asyncio.Event | None = None
+        self._active_rate_queue: asyncio.Queue[float] | None = None
         self._proc: PlannerProcess | None = None
         self._data_push: ZmqPushTransport | None = None
         self._data_pull: ZmqPullTransport | None = None
@@ -261,7 +293,12 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         self._rate = declare(
             self,
-            Param[float]("planner_rate_hz", 10.0, "Planner step rate in Hz.", constraint=Range(lo=0.0, lo_open=True)),
+            Param[float](
+                "planner_rate_hz",
+                10.0,
+                "Planner step rate in Hz.",
+                constraint=Range(lo=0.0, lo_open=True),
+            ),
         )
         self._dropped_features_logged: set[str] = set()
         self._interval: float = 1.0 / self._rate.value
@@ -303,6 +340,16 @@ class PlannerEdgeNode(ArenaMixinNode):
         )
 
         self._interval, self._follow_interval = await self._snap_intervals()
+        self._replan_every_ticks = max(1, round(self._replan_period_s / self._interval))
+        if self._global_plan_action:
+            from nav2_msgs.action import ComputePathToPose  # noqa: PLC0415
+
+            plan_timeout = self._deadline_s if self._deadline_s > 0.0 else _GLOBAL_PLAN_CALL_TIMEOUT_S
+            self._plan_client = self.create_action_client_wrapper(
+                ComputePathToPose,
+                self._global_plan_action,
+                timeout=plan_timeout,
+            )
         self._beat = LockstepBeat(self, "planner", grace_s=None, sleep=asyncio.sleep)
 
         self._proc = PlannerProcess(self._planner_command, endpoints)
@@ -375,12 +422,20 @@ class PlannerEdgeNode(ArenaMixinNode):
         if self._proc is not None:
             rc = self._proc.stop()
 
-        for sock in (self._data_push, self._data_pull, self._control_push, self._control_pull):
+        for sock in (
+            self._data_push,
+            self._data_pull,
+            self._control_push,
+            self._control_pull,
+        ):
             if sock is not None:
                 sock.close()
 
         if self._obs_manager is not None:
             self._obs_manager.shutdown()
+        if self._plan_client is not None:
+            self._plan_client.client.destroy()
+            self._plan_client = None
 
         if rc not in (0, -signal.SIGTERM, -signal.SIGKILL):
             raise RuntimeError(f"planner subprocess exited with code {rc}")
@@ -452,71 +507,114 @@ class PlannerEdgeNode(ArenaMixinNode):
         self.get_logger().info(f"run_loop entered interval_s={self._interval:.4f} deadline_s={self._deadline_s:g}")
 
         try:
-            with self.sim_time_rate(1.0 / self._interval) as (done, rate_events):
-                loop = self.event_loop
-                follow = loop.create_task(self._follow_loop(done))
-                timing = {"sim": 0.0, "collect": 0.0, "action": 0.0}
-                pulsed_at = loop.time()
-                try:
-                    await self._beat.acquire(self._interval)
-                    while not done.is_set():
-                        await rate_events.get()
-                        tick_start = loop.time()
-                        timing["sim"] += tick_start - pulsed_at
+            loop = self.event_loop
+            outer_done = asyncio.Event()
+            follow = loop.create_task(self._follow_loop(outer_done))
+            timing = {"sim": 0.0, "plan": 0.0, "collect": 0.0, "action": 0.0}
+            pulsed_at = loop.time()
+            try:
+                await self._beat.acquire(self._interval)
+                while not outer_done.is_set():
+                    self._reanchor_requested = False
+                    skip_zero_dt = self._skip_initial_rate_tick
+                    self._skip_initial_rate_tick = False
+                    with self.sim_time_rate(1.0 / self._interval) as (
+                        done,
+                        rate_events,
+                    ):
+                        self._active_rate_done = done
+                        self._active_rate_queue = rate_events
+                        while not done.is_set():
+                            dt = await rate_events.get()
+                            if self._reanchor_requested:
+                                break
+                            if skip_zero_dt and dt == 0.0:
+                                skip_zero_dt = False
+                                continue
+                            skip_zero_dt = False
 
-                        t = self.sim_time
-                        features = self._filter_wire_features(self._obs_manager.collect())
-                        if self._execution is not None and self._advance_execution(features, t.to_seconds()):
+                            tick_start = loop.time()
+                            timing["sim"] += tick_start - pulsed_at
+
+                            t = self.sim_time
+                            if not self._driving and self._pending_phase_reset is None:
+                                self._beat.pulse(stamp=t.to_msg())
+                                pulsed_at = loop.time()
+                                continue
+
+                            await self._await_tick_observations(t)
+                            if self._pre_tick_hook is not None:
+                                await self._pre_tick_hook(t)
+                            if self._pending_phase_reset is not None:
+                                ep_id, init_state = self._pending_phase_reset
+                                self._pending_phase_reset = None
+                                await self._apply_in_episode_phase_reset(ep_id, init_state, t)
+                            if not self._driving:
+                                self._beat.pulse(stamp=t.to_msg())
+                                pulsed_at = loop.time()
+                                continue
+
+                            plan_start = loop.time()
+                            await self._maybe_replan(t)
+                            plan_done = loop.time()
+                            timing["plan"] += plan_done - plan_start
+
+                            features = self._filter_wire_features(self._obs_manager.collect())
+                            if self._execution is not None and self._advance_execution(features, t.to_seconds()):
+                                self._beat.pulse(stamp=t.to_msg())
+                                pulsed_at = loop.time()
+                                continue
+                            self._seq += 1
+                            collected_at = loop.time()
+                            timing["collect"] += collected_at - plan_done
+
+                            obs_frame = Obs(
+                                t_sec=t.sec,
+                                t_nanosec=t.nanosec,
+                                seq=self._seq,
+                                features=features,
+                            )
+                            try:
+                                self._data_push.send_frame(encode_frame(obs_frame))
+                            except BridgeError as exc:
+                                self._mark_dead(str(exc))
+
+                            frame = await self._await_action()
+                            timing["action"] += loop.time() - collected_at
+                            if isinstance(frame, Action):
+                                if frame.seq > self._seq:
+                                    self.get_logger().warning(
+                                        f"discarding impossible Action seq={frame.seq} > sent={self._seq}"
+                                    )
+                                else:
+                                    self._publish_action(frame, features)
+                            else:
+                                self.get_logger().warning(
+                                    f"unexpected non-Action frame on action queue seq={self._seq}: "
+                                    f"{type(frame).__name__}={frame!r}"
+                                )
                             self._beat.pulse(stamp=t.to_msg())
                             pulsed_at = loop.time()
-                            continue
-                        self._seq += 1
-                        collected_at = loop.time()
-                        timing["collect"] += collected_at - tick_start
-
-                        obs_frame = Obs(
-                            t_sec=t.sec,
-                            t_nanosec=t.nanosec,
-                            seq=self._seq,
-                            features=features,
-                        )
-                        try:
-                            self._data_push.send_frame(encode_frame(obs_frame))
-                        except BridgeError as exc:
-                            self._mark_dead(str(exc))
-
-                        frame = await self._await_action()
-                        timing["action"] += loop.time() - collected_at
-                        if isinstance(frame, Action):
-                            if frame.seq > self._seq:
-                                self.get_logger().warning(
-                                    f"discarding impossible Action seq={frame.seq} > sent={self._seq}"
+                            if self._seq % _TIMING_LOG_EVERY == 0:
+                                avg = {k: 1e3 * v / _TIMING_LOG_EVERY for k, v in timing.items()}
+                                gens = " ".join(
+                                    f"{k}={1e3 * v / _TIMING_LOG_EVERY:.1f}"
+                                    for k, v in self._obs_manager.generator_seconds.items()
                                 )
-                            else:
-                                self._publish_action(frame, features)
-                        else:
-                            self.get_logger().warning(
-                                f"unexpected non-Action frame on action queue seq={self._seq}: "
-                                f"{type(frame).__name__}={frame!r}"
-                            )
-                        self._beat.pulse(stamp=t.to_msg())
-                        pulsed_at = loop.time()
-                        if self._seq % _TIMING_LOG_EVERY == 0:
-                            avg = {k: 1e3 * v / _TIMING_LOG_EVERY for k, v in timing.items()}
-                            gens = " ".join(
-                                f"{k}={1e3 * v / _TIMING_LOG_EVERY:.1f}"
-                                for k, v in self._obs_manager.generator_seconds.items()
-                            )
-                            self.get_logger().info(
-                                f"tick wall ms (avg of {_TIMING_LOG_EVERY}): "
-                                f"sim={avg['sim']:.1f} collect={avg['collect']:.1f} action={avg['action']:.1f} "
-                                f"[{gens}]"
-                            )
-                            timing = dict.fromkeys(timing, 0.0)
-                            self._obs_manager.generator_seconds.clear()
-                finally:
-                    follow.cancel()
-                    await self._beat.release()
+                                self.get_logger().info(
+                                    f"tick wall ms (avg of {_TIMING_LOG_EVERY}): "
+                                    f"sim={avg['sim']:.1f} plan={avg['plan']:.1f} "
+                                    f"collect={avg['collect']:.1f} action={avg['action']:.1f} "
+                                    f"[{gens}]"
+                                )
+                                timing = dict.fromkeys(timing, 0.0)
+                                self._obs_manager.generator_seconds.clear()
+            finally:
+                outer_done.set()
+                self._active_rate_done = None
+                self._active_rate_queue = None
+                follow.cancel()
+                await self._beat.release()
         except BaseException as exc:
             self.get_logger().error(f"run_loop crashed: {exc!r}")
             raise
@@ -593,9 +691,40 @@ class PlannerEdgeNode(ArenaMixinNode):
             self._mark_dead(str(exc))
             raise _PlannerDiedError(str(exc)) from exc
 
+    @property
+    def is_driving(self) -> bool:
+        return self._driving
+
+    def stage_phase_reset(
+        self,
+        episode_id: str,
+        initial_state: dict | None = None,
+    ) -> None:
+        """Stage an in-episode phase transition so Reset and replan run atomically on the next planner tick."""
+        self._pending_phase_reset = (episode_id, initial_state)
+
+    def inject_observation(self, key: str, msg: object) -> None:
+        if self._obs_manager is not None:
+            self._obs_manager.inject(key, msg)
+
+    async def await_global_planner_ready(self, timeout_s: float = 30.0) -> None:
+        if self._plan_client is None:
+            return
+        deadline = self.event_loop.time() + timeout_s
+        costmap = self._obs_manager.collector("costmap") if self._obs_manager is not None else None
+        while self.event_loop.time() < deadline:
+            server_ready = self._plan_client.client.server_is_ready()
+            costmap_ready = costmap is None or not costmap.stale
+            if server_ready and costmap_ready:
+                return
+            await asyncio.sleep(_GLOBAL_PLAN_READY_POLL_S)
+        self.get_logger().warning("global planner or costmap not ready before timeout; proceeding")
+
     async def request_cancel(self) -> None:
         """Send Cancel and await CancelAck."""
         self._driving = False
+        self._pending_phase_reset = None
+        self._plan_due = False
         self._stop_execution()
         self._send_control(Cancel())
         frame = await self._drain_until(CancelAck)
@@ -609,20 +738,156 @@ class PlannerEdgeNode(ArenaMixinNode):
     ) -> None:
         """Send Reset and await ResetAck; warn if round-trip exceeds one sim step."""
         t_before = self.sim_time
+        self._pending_phase_reset = None
         self._stop_execution()
         if self._obs_manager is not None:
             self._obs_manager.reset()
+        self._seed_goal_pose(initial_state, t_before)
         self._send_control(Reset(episode_id=episode_id, initial_state=initial_state))
         frame = await self._drain_until(ResetAck)
         if not isinstance(frame, ResetAck):
             raise ProtocolError(f"expected reset_ack, got {frame!r}")
         self._signal = ""
+        self._plan_due = self._plan_client is not None and self._active_goal_pose is not None
+        self._ticks_since_plan = 0
         self._driving = True
+        self._trigger_reanchor()
+        await asyncio.sleep(0)
         t_after = self.sim_time
         step_s = self._interval
         elapsed = (t_after - t_before).to_seconds()
         if elapsed > step_s:
             self.get_logger().warning(f"reset round-trip {elapsed:.3f}s > one sim step {step_s:.3f}s")
+
+    def _trigger_reanchor(self) -> None:
+        if self._active_rate_done is None or self._active_rate_queue is None:
+            return
+        self._reanchor_requested = True
+        self._skip_initial_rate_tick = True
+        self._active_rate_done.set()
+        self._active_rate_queue.put_nowait(0.0)
+
+    async def _apply_in_episode_phase_reset(
+        self,
+        episode_id: str,
+        initial_state: dict | None,
+        t: Time,
+    ) -> None:
+        self._execution = None
+        if self._obs_manager is not None:
+            self._obs_manager.invalidate(self._global_plan_key)
+        self._seed_goal_pose(initial_state, t)
+        self._send_control(Reset(episode_id=episode_id, initial_state=initial_state))
+        frame = await self._drain_until(ResetAck)
+        if not isinstance(frame, ResetAck):
+            raise ProtocolError(f"expected reset_ack, got {frame!r}")
+        self._signal = ""
+        self._plan_due = self._plan_client is not None and self._active_goal_pose is not None
+        self._ticks_since_plan = 0
+        self._driving = True
+
+    def _seed_goal_pose(self, initial_state: dict | None, t: Time) -> None:
+        goal_dict = (initial_state or {}).get("goal_pose")
+        if not isinstance(goal_dict, dict) or "x" not in goal_dict or "y" not in goal_dict:
+            self._active_goal_pose = None
+            return
+        yaw = float(goal_dict.get("theta", 0.0))
+        msg = geometry_msgs.msg.PoseStamped()
+        msg.header.frame_id = self._target_frame
+        msg.header.stamp = t.to_msg()
+        msg.pose.position.x = float(goal_dict["x"])
+        msg.pose.position.y = float(goal_dict["y"])
+        msg.pose.orientation.z = math.sin(yaw * 0.5)
+        msg.pose.orientation.w = math.cos(yaw * 0.5)
+        self._active_goal_pose = msg
+        if self._obs_manager is not None:
+            self._obs_manager.inject("goal_pose", msg)
+
+    async def _await_tick_observations(self, t: Time) -> None:
+        if self._obs_manager is None:
+            return
+        t_ns = t.to_nanoseconds()
+        if t_ns <= 0:
+            return
+        from arena_planners.observations.data_sources.tf import RobotPoseTFGenerator  # noqa: PLC0415
+
+        odom = self._obs_manager.collector("robot_state")
+        tf_gen = self._obs_manager.generator("robot_pose_from_tf") or self._obs_manager.generator("robot_pose")
+        tf_pose = tf_gen if isinstance(tf_gen, RobotPoseTFGenerator) else None
+        rclpy_t = t.to_rclpy()
+        min_ns = t_ns - _OBS_STAMP_EPS_NS
+
+        def _ready() -> bool:
+            if odom is not None:
+                if odom.update_count > 0 and (odom.msg_stamp_ns is None or odom.msg_stamp_ns < min_ns):
+                    return False
+                return True
+            if tf_pose is not None and tf_pose.ready and not tf_pose.has_transform_at(rclpy_t):
+                return False
+            return True
+
+        deadline = self.event_loop.time() + _OBS_SYNC_WAIT_S
+        while not _ready() and self.event_loop.time() < deadline:
+            await asyncio.sleep(0.0005)
+
+    def _current_pose_for_plan(self) -> tuple[float, float, float] | None:
+        if self._obs_manager is None:
+            return None
+        tf_gen = self._obs_manager.generator("robot_pose_from_tf") or self._obs_manager.generator("robot_pose")
+        if tf_gen is not None:
+            pose = tf_gen.get_observation({})
+            if pose is not None and len(pose) >= 3:
+                return float(pose[0]), float(pose[1]), float(pose[2])
+        odom = self._obs_manager.collector("robot_state")
+        if odom is not None:
+            state = odom.get_observation()
+            if state is not None and len(state) >= 5:
+                return float(state[0]), float(state[1]), float(state[4])
+        return None
+
+    async def _maybe_replan(self, t: Time) -> None:
+        if self._plan_client is None or self._active_goal_pose is None or self._obs_manager is None:
+            return
+        if not self._plan_due and self._ticks_since_plan < self._replan_every_ticks:
+            self._ticks_since_plan += 1
+            return
+
+        from action_msgs.msg import GoalStatus  # noqa: PLC0415
+        from nav2_msgs.action import ComputePathToPose  # noqa: PLC0415
+
+        goal_req = ComputePathToPose.Goal()
+        goal_pose = geometry_msgs.msg.PoseStamped()
+        goal_pose.header.frame_id = self._active_goal_pose.header.frame_id
+        goal_pose.header.stamp = t.to_msg()
+        goal_pose.pose = self._active_goal_pose.pose
+        goal_req.goal = goal_pose
+        if self._planner_id:
+            goal_req.planner_id = self._planner_id
+
+        pose_2d = self._current_pose_for_plan()
+        if pose_2d is not None:
+            rx, ry, ryaw = pose_2d
+            start_pose = geometry_msgs.msg.PoseStamped()
+            start_pose.header.frame_id = self._target_frame
+            start_pose.header.stamp = t.to_msg()
+            start_pose.pose.position.x = rx
+            start_pose.pose.position.y = ry
+            start_pose.pose.orientation.z = math.sin(ryaw * 0.5)
+            start_pose.pose.orientation.w = math.cos(ryaw * 0.5)
+            goal_req.start = start_pose
+            goal_req.use_start = True
+        else:
+            goal_req.use_start = False
+
+        wrapped = await self._plan_client.send_and_await(goal_req)
+        if wrapped is not None and wrapped.status == GoalStatus.STATUS_SUCCEEDED:
+            self._obs_manager.inject(self._global_plan_key, wrapped.result.path)
+            self._plan_due = False
+            self._ticks_since_plan = 1
+        else:
+            status = getattr(wrapped, "status", None)
+            self.get_logger().warning(f"synchronous compute_path_to_pose failed (status={status})")
+            self._ticks_since_plan += 1
 
     # ------------------------------------------------------------------
     # Helpers
@@ -746,7 +1011,12 @@ class PlannerEdgeNode(ArenaMixinNode):
             t_s = self.sim_time.to_seconds()
             try:
                 chunk = start_chunk(
-                    kind, entries, self._robot_pose(features), t_s, self._chunk_config, self._chunk_limits
+                    kind,
+                    entries,
+                    self._robot_pose(features),
+                    t_s,
+                    self._chunk_config,
+                    self._chunk_limits,
                 )
             except ValueError as exc:
                 self.get_logger().warning(f"cannot start {kind} chunk: {exc}, holding still")
