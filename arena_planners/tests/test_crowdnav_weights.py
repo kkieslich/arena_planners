@@ -209,6 +209,13 @@ def test_sarl_batched_81xmx13_equivalence_horizon_and_850_walker_latency(
     assert act_850 == pytest.approx(act_near, abs=1e-7)
     assert np.allclose(vals_850, vals_near, atol=1e-7)
 
+    # Live ZeroMQ msgpack-numpy delivers pedestrians as 2D/empty np.ndarray; verify zero truthiness ValueError
+    arr_850 = np.asarray(near_peds + far_and_other_floor_peds, dtype=np.float64)
+    act_arr_850 = mod.step({**base_features, "pedestrians": arr_850})
+    assert act_arr_850 == pytest.approx(act_near, abs=1e-7)
+    act_arr_empty = mod.step({**base_features, "pedestrians": np.empty((0, 5), dtype=np.float64)})
+    assert len(act_arr_empty) == 2 and all(np.isfinite(v) for v in act_arr_empty)
+
     # Benchmark 850 walkers (including >24 within 10 m so full (81, 24, 13) batch executes): must be < 5 ms/tick
     dense_850 = [
         [
