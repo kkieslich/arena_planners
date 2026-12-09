@@ -264,17 +264,26 @@ def test_planner_edge_node_synchronous_plan_barrier_and_staged_phase_reset() -> 
                 pulses.append((int(sec) * 1_000_000_000 + int(nsec), len(plan_requests), len(cmds)))
 
         try:
-            _publish_sim_step(1.0, 0.5)
-            await asyncio.sleep(0.05)
             await edge.setup()
+            for _ in range(50):
+                if odom_pub.get_subscription_count() > 0 and clock_pub.get_subscription_count() > 0:
+                    break
+                await asyncio.sleep(0.01)
             await edge.await_global_planner_ready(timeout_s=2.0)
             edge._beat = _SpyBeat()  # type: ignore[assignment]
             edge._interval = 0.1
             edge._replan_every_ticks = 3
             run_task = asyncio.create_task(edge.run_loop())
-            await asyncio.sleep(0.05)
+            for _ in range(50):
+                _publish_sim_step(1.0, 0.5)
+                if len(pulses) >= 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(pulses) >= 1
 
             await edge.request_reset("phase_1", {"goal_pose": {"x": 8.0, "y": 2.0, "theta": 0.0}})
+            _publish_sim_step(1.0, 0.5)
+            await asyncio.sleep(0.02)
             cmds.clear()
             pulses.clear()
 

@@ -819,7 +819,7 @@ class PlannerEdgeNode(ArenaMixinNode):
 
         def _ready() -> bool:
             if odom is not None:
-                if odom.update_count > 0 and (odom.msg_stamp_ns is None or odom.msg_stamp_ns < min_ns):
+                if odom.stale or odom.msg_stamp_ns is None or odom.msg_stamp_ns < min_ns:
                     return False
                 return True
             if tf_pose is not None and tf_pose.ready and not tf_pose.has_transform_at(rclpy_t):
