@@ -31,3 +31,18 @@ class CostmapGrid:
         if not (0 <= row < self.data.shape[0] and 0 <= col < self.data.shape[1]):
             return True
         return int(self.data[row, col]) < _BLOCKED
+
+    def segment_is_clear(self, x0: float, y0: float, x1: float, y1: float, samples: int) -> bool:
+        """Vectorized clearance check along a straight chord sampled with `np.linspace(0.0, 1.0, samples)`."""
+        if self.resolution <= 0.0 or self.data.size == 0:
+            return True
+        t = np.linspace(0.0, 1.0, samples)
+        xs = x0 + (x1 - x0) * t
+        ys = y0 + (y1 - y0) * t
+        cols = ((xs - self.origin_x) / self.resolution).astype(np.intp)
+        rows = ((ys - self.origin_y) / self.resolution).astype(np.intp)
+        h, w = self.data.shape
+        in_bounds = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+        if not np.any(in_bounds):
+            return True
+        return bool(np.all(self.data[rows[in_bounds], cols[in_bounds]] < _BLOCKED))
